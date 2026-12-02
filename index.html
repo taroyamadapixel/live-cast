@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>シンプルライブ配信</title>
+  <style>
+    body { font-family: sans-serif; max-width: 800px; margin: 20px auto; }
+    video { width: 100%; background: #000; border-radius: 8px; }
+    #chat-box { border: 1px solid #ccc; height: 200px; overflow-y: scroll; padding: 10px; margin: 10px 0; }
+  </style>
+</head>
+<body>
+  <h2>1対多 ライブ配信</h2>
+  <div>
+    <button id="start-btn">配信を開始する（ホスト用）</button>
+    <button id="watch-btn">配信を視聴する（参加者用）</button>
+  </div>
+  <video id="video" autoplay playsinline></video>
+
+  <h3>コメント</h3>
+  <div id="chat-box"></div>
+  <input type="text" id="name-input" placeholder="名前" style="width: 120px;">
+  <input type="text" id="msg-input" placeholder="コメントを入力..." style="width: 300px;">
+  <button id="send-btn">送信</button>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import { getFirestore, collection, doc, setDoc, addDoc, onSnapshot, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+    // ★ここに自分のFirebase設定を貼り付ける
+    const firebaseConfig = {
+      apiKey: "YOUR_API_KEY",
+      authDomain: "YOUR_PROJECT.firebaseapp.com",
+      projectId: "YOUR_PROJECT_ID"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const servers = { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }] };
+
+    const video = document.getElementById("video");
+    const roomRef = doc(db, "rooms", "live_room_1");
+
+    // 1. ホスト（配信者）の処理
+    document.getElementById("start-btn").onclick = async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      video.srcObject = stream;
+      video.muted = true; // 自分の声のハウリング防止
+
+      // 参加者が入ってくるたびに個別のWebRTC接続を作る
+      onSnapshot(collection(roomRef, "viewers"), (snapshot) => {
+        snapshot.docChanges().forEach(async (change) => {
+          if (change.type === "added") {
+            const viewerId = change.doc.id;
+            const pc = new RTCPeerConnection(servers);
+            stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+            const viewerDoc = doc(roomRef, "viewers", viewerId);
+            pc.onicecandidate = (e) => {
+              if (e.candidate) addDoc(collection(viewerDoc, "offerCandidates"), e.candidate.toJSON());
+            };
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await setDoc(viewerDoc, { offer: { type: offer.type, sdp: offer.sdp } }, { merge: true });
+
+            // 参加者からの応答(Answer)を待つ
+            onSnapshot(viewerDoc, (docSnap) => {
+              const data = docSnap.data();
+              if (data?.answer && !pc.currentRemoteDescription) {
+                pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+              }
+            });
+            onSnapshot(collection(viewerDoc, "answerCandidates"), (candSnap) => {
+              candSnap.docChanges().forEach((c) => {
+                if (c.type === "added") pc.addIceCandidate(new RTCIceCandidate(c.doc.data()));
+              });
+            });
+          }
+        });
+      });
+    };
+
+    // 2. 参加者（視聴者）の処理
+    document.getElementById("watch-btn").onclick = async () => {
+      const pc = new RTCPeerConnection(servers);
+      pc.ontrack = (e) => { video.srcObject = e.streams[0]; };
+
+      const viewerDoc = doc(collection(roomRef, "viewers"));
+      await setDoc(viewerDoc, { joined: true });
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) addDoc(collection(viewerDoc, "answerCandidates"), e.candidate.toJSON());
+      };
+
+      onSnapshot(viewerDoc, async (docSnap) => {
+        const data = docSnap.data();
+        if (data?.offer && !pc.currentRemoteDescription) {
+          await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await setDoc(viewerDoc, { answer: { type: answer.type, sdp: answer.sdp } }, { merge: true });
+        }
+      });
+
+      onSnapshot(collection(viewerDoc, "offerCandidates"), (candSnap) => {
+        candSnap.docChanges().forEach((c) => {
+          if (c.type === "added") pc.addIceCandidate(new RTCIceCandidate(c.doc.data()));
+        });
+      });
+    };
+
+    // 3. コメント機能の処理（双方向リアルタイム）
+    const commentsRef = collection(roomRef, "comments");
+    document.getElementById("send-btn").onclick = async () => {
+      const name = document.getElementById("name-input").value || "匿名";
+      const text = document.getElementById("msg-input").value;
+      if (!text) return;
+      await addDoc(commentsRef, { name, text, createdAt: serverTimestamp() });
+      document.getElementById("msg-input").value = "";
+    };
+
+    onSnapshot(query(commentsRef, orderBy("createdAt")), (snap) => {
+      const chatBox = document.getElementById("chat-box");
+      chatBox.innerHTML = "";
+      snap.forEach((d) => {
+        const { name, text } = d.data();
+        chatBox.innerHTML += `<div><b>${name}:</b> ${text}</div>`;
+      });
+      chatBox.scrollTop = chatBox.scrollHeight;
+    });
+  </script>
+</body>
+</html>
